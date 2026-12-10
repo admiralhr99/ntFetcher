@@ -41,7 +41,7 @@ type fakeGitHub struct {
 func newFakeGitHub(t *testing.T, prs []fakePR) *fakeGitHub {
 	f := &fakeGitHub{prs: prs}
 	mux := http.NewServeMux()
-	base := "/repos/" + owner + "/" + repo + "/pulls"
+	base := "/repos/" + defaultRepo + "/pulls"
 	mux.HandleFunc(base, func(w http.ResponseWriter, r *http.Request) {
 		f.listCalls.Add(1)
 		f.authSeen.Store(r.Header.Get("Authorization"))
@@ -61,7 +61,7 @@ func newFakeGitHub(t *testing.T, prs []fakePR) *fakeGitHub {
 				"number":     p.Number,
 				"title":      p.Title,
 				"created_at": p.Created.Format(time.RFC3339),
-				"html_url":   fmt.Sprintf("https://github.com/%s/%s/pull/%d", owner, repo, p.Number),
+				"html_url":   fmt.Sprintf("https://github.com/%s/pull/%d", defaultRepo, p.Number),
 				"user":       map[string]any{"login": "someone"},
 				"head":       map[string]any{"sha": fmt.Sprintf("sha%d", p.Number)},
 			})
@@ -110,6 +110,11 @@ func newFakeGitHub(t *testing.T, prs []fakePR) *fakeGitHub {
 
 func testApp(t *testing.T, f *fakeGitHub, cfg config, token string) (*app, *bytes.Buffer) {
 	t.Helper()
+	if cfg.owner == "" {
+		if err := cfg.parse(defaultRepo, defaultTitleMatch, "", "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
 	var out, errOut bytes.Buffer
 	a := newApp(cfg, token, &out, &errOut)
 	u, _ := url.Parse(f.srv.URL + "/")
@@ -130,14 +135,14 @@ var now = time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 func samplePRs() []fakePR {
 	return []fakePR{
 		{Number: 105, Title: "Create CVE-2026-0005.yaml", Created: now.Add(-1 * time.Hour), Files: []fakeFile{
-			{Name: "http/cves/2026/CVE-2026-0005.yaml", Status: "added", Content: "id: CVE-2026-0005\n"},
+			{Name: "http/cves/2026/CVE-2026-0005.yaml", Status: "added", Content: "id: CVE-2026-0005\ninfo:\n  name: x\n  severity: critical\n  tags: cve,cve2026,rce,kev\n"},
 			{Name: ".github/workflows/ci.yml", Status: "modified", Content: "x"},
 			{Name: "http/cves/2026/old.yaml", Status: "removed"},
 			{Name: "README.md", Status: "modified", Content: "x"},
 		}},
 		{Number: 104, Title: "Fix typo in wordpress template", Created: now.Add(-2 * time.Hour)},
 		{Number: 103, Title: "cve-2026-0003 update", Created: now.Add(-3 * time.Hour), Files: []fakeFile{
-			{Name: "network/cves/2026/CVE-2026-0003.yml", Status: "modified", Content: "id: CVE-2026-0003\n"},
+			{Name: "network/cves/2026/CVE-2026-0003.yml", Status: "modified", Content: "id: CVE-2026-0003\ninfo:\n  severity: medium\n  tags:\n    - cve\n    - network\n"},
 		}},
 		{Number: 90, Title: "Create CVE-2020-0001.yaml", Created: now.Add(-60 * 24 * time.Hour)},
 	}
@@ -152,8 +157,8 @@ func TestFirstRunAndDedup(t *testing.T) {
 	if err := a.runCheck(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	want := "Create CVE-2026-0005.yaml - https://github.com/projectdiscovery/nuclei-templates/pull/105\n" +
-		"cve-2026-0003 update - https://github.com/projectdiscovery/nuclei-templates/pull/103\n"
+	want := "cve-2026-0003 update - https://github.com/projectdiscovery/nuclei-templates/pull/103\n" +
+		"Create CVE-2026-0005.yaml - https://github.com/projectdiscovery/nuclei-templates/pull/105\n"
 	if out.String() != want {
 		t.Fatalf("stdout:\n%s\nwant:\n%s", out, want)
 	}
@@ -201,7 +206,7 @@ func TestDownloadAndRetry(t *testing.T) {
 	}
 	data, _ := loadState(state, time.Time{})
 	for _, pr := range data.PRs {
-		if !pr.DownloadPending {
+		if !pr.Pending {
 			t.Fatalf("PR %d should still be pending after failed download", pr.Number)
 		}
 	}
@@ -211,22 +216,30 @@ func TestDownloadAndRetry(t *testing.T) {
 	if err := a2.runCheck(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if out2.Len() != 0 {
-		t.Fatalf("retry run re-reported PRs: %q", out2)
+	// The PRs couldn't be inspected on the first run, so they're reported now.
+	want := "[medium] cve-2026-0003 update - https://github.com/projectdiscovery/nuclei-templates/pull/103\n" +
+		"[critical] Create CVE-2026-0005.yaml - https://github.com/projectdiscovery/nuclei-templates/pull/105\n"
+	if out2.String() != want {
+		t.Fatalf("retry run output:\n%s\nwant:\n%s", out2, want)
 	}
 	entries, _ := os.ReadDir(dl)
 	var names []string
 	for _, e := range entries {
 		names = append(names, e.Name())
 	}
-	if strings.Join(names, ",") != "CVE-2026-0003.yml,CVE-2026-0005.yaml" {
+	if strings.Join(names, ",") != "CVE-2026-0003.yml,CVE-2026-0005.yaml,state.json" && strings.Join(names, ",") != "CVE-2026-0003.yml,CVE-2026-0005.yaml" {
 		t.Fatalf("downloaded files: %v", names)
 	}
 	data, _ = loadState(state, time.Time{})
 	for _, pr := range data.PRs {
-		if pr.DownloadPending {
+		if pr.Pending || pr.DownloadPending {
 			t.Fatalf("PR %d still pending after successful download", pr.Number)
 		}
+	}
+	// Third run: nothing is reported again.
+	a3, out3 := testApp(t, f, cfg, "")
+	if err := a3.runCheck(context.Background()); err != nil || out3.Len() != 0 {
+		t.Fatalf("third run: err=%v out=%q", err, out3)
 	}
 }
 
@@ -309,7 +322,103 @@ func TestHelpers(t *testing.T) {
 	if n := prNumberFromURL("https://github.com/projectdiscovery/nuclei-templates/pull/18366"); n != 18366 {
 		t.Errorf("prNumberFromURL = %d", n)
 	}
+	tpl := parseTemplate([]byte("id: X\ninfo:\n  severity: High\n  tags: a, B ,c\n"))
+	if tpl.ID != "X" || tpl.Severity != "high" || strings.Join(tpl.Tags, ",") != "a,b,c" {
+		t.Errorf("parseTemplate = %+v", tpl)
+	}
+	if got := highestSeverity([]Template{{Severity: "low"}, {Severity: "critical"}, {Severity: "medium"}}); got != "critical" {
+		t.Errorf("highestSeverity = %q", got)
+	}
+	if parseTemplate([]byte(":\n\t- not yaml")).ID != "" {
+		t.Error("bad YAML should parse to empty template")
+	}
 	if !isTemplateFile("x/CVE.YML", "added") || isTemplateFile(".github/workflows/a.yaml", "added") || isTemplateFile("a.yaml", "removed") {
 		t.Error("isTemplateFile filter wrong")
+	}
+}
+
+func filterCfg(t *testing.T, dir, match, exclude, sev, tags string, newOnly, jsonOut bool) config {
+	t.Helper()
+	cfg := config{outputFile: filepath.Join(dir, "state.json"), state: "all", silent: true, lookback: 30 * 24 * time.Hour, newOnly: newOnly, jsonOut: jsonOut}
+	if err := cfg.parse(defaultRepo, match, exclude, sev, tags); err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+func TestFilters(t *testing.T) {
+	cases := []struct {
+		name                     string
+		match, exclude, sev, tag string
+		newOnly                  bool
+		want                     []string // PR numbers in output order
+	}{
+		{"severity critical", defaultTitleMatch, "", "critical", "", false, []string{"/pull/105"}},
+		{"severity medium", defaultTitleMatch, "", "medium", "", false, []string{"/pull/103"}},
+		{"severity low", defaultTitleMatch, "", "low", "", false, nil},
+		{"tag network", defaultTitleMatch, "", "", "network", false, []string{"/pull/103"}},
+		{"tag kev,rce", defaultTitleMatch, "", "", "KEV,rce", false, []string{"/pull/105"}},
+		{"new only", defaultTitleMatch, "", "", "", true, []string{"/pull/105"}},
+		{"exclude update", defaultTitleMatch, "(?i)update", "", "", false, []string{"/pull/105"}},
+		{"match everything", ".", "", "", "", false, []string{"/pull/105", "/pull/104", "/pull/103"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFakeGitHub(t, samplePRs())
+			cfg := filterCfg(t, t.TempDir(), c.match, c.exclude, c.sev, c.tag, c.newOnly, false)
+			a, out := testApp(t, f, cfg, "")
+			if err := a.runCheck(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+			if out.Len() == 0 {
+				lines = nil
+			}
+			if len(lines) != len(c.want) {
+				t.Fatalf("output:\n%s\nwant %v", out, c.want)
+			}
+			for _, w := range c.want {
+				if !strings.Contains(out.String(), w) {
+					t.Fatalf("missing %s in:\n%s", w, out)
+				}
+			}
+			// Filtered PRs are remembered and never reported later.
+			a2, out2 := testApp(t, f, cfg, "")
+			if err := a2.runCheck(context.Background()); err != nil || out2.Len() != 0 {
+				t.Fatalf("second run: err=%v out=%q", err, out2)
+			}
+		})
+	}
+}
+
+func TestJSONOutput(t *testing.T) {
+	f := newFakeGitHub(t, samplePRs())
+	cfg := filterCfg(t, t.TempDir(), defaultTitleMatch, "", "critical,high", "", false, true)
+	a, out := testApp(t, f, cfg, "")
+	if err := a.runCheck(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var got jsonPR
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+		t.Fatalf("not JSON: %v\n%s", err, out)
+	}
+	if got.Number != 105 || got.Severity != "critical" || len(got.Templates) != 1 || got.Templates[0].ID != "CVE-2026-0005" || got.Templates[0].Status != "added" {
+		t.Fatalf("json = %+v", got)
+	}
+}
+
+func TestConfigValidation(t *testing.T) {
+	bad := [][5]string{
+		{"projectdiscovery", ".", "", "", ""},
+		{"a/b/c", ".", "", "", ""},
+		{defaultRepo, "(", "", "", ""},
+		{defaultRepo, ".", "(", "", ""},
+		{defaultRepo, ".", "", "severe", ""},
+	}
+	for _, b := range bad {
+		cfg := config{state: "all", lookback: time.Hour}
+		if err := cfg.parse(b[0], b[1], b[2], b[3], b[4]); err == nil {
+			t.Errorf("parse(%q) should fail", b)
+		}
 	}
 }

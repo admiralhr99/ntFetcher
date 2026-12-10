@@ -15,27 +15,43 @@ import (
 	"os/signal"
 	"path"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/google/go-github/v39/github"
+	"gopkg.in/yaml.v3"
 )
 
 const (
 	Version = "0.3.0"
 
-	owner = "projectdiscovery"
-	repo  = "nuclei-templates"
+	defaultRepo = "projectdiscovery/nuclei-templates"
 
 	selfOwner = "admiralhr99"
 	selfRepo  = "ntFetcher"
 
-	httpTimeout     = 30 * time.Second
-	maxTemplateSize = 5 << 20 // refuse to save anything larger than 5 MB
-	downloadRetries = 3
+	httpTimeout          = 30 * time.Second
+	maxTemplateSize      = 5 << 20 // refuse to save anything larger than 5 MB
+	maxTemplatesPerPR    = 100     // bulk PRs: inspect at most this many templates
+	downloadRetries      = 3
+	defaultTitleMatch    = `(?i)cve`
+	severityUnknownLevel = -1
 )
+
+var severityLevels = map[string]int{"info": 0, "unknown": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+
+// Template is a nuclei template touched by a pull request.
+type Template struct {
+	Path     string   `json:"path"`
+	Status   string   `json:"status,omitempty"` // added, modified, renamed...
+	ID       string   `json:"id,omitempty"`
+	Severity string   `json:"severity,omitempty"`
+	Tags     []string `json:"tags,omitempty"`
+}
 
 type PullRequest struct {
 	Number    int       `json:"number,omitempty"`
@@ -48,8 +64,16 @@ type PullRequest struct {
 	Head struct {
 		SHA string `json:"sha"`
 	} `json:"head"`
-	// DownloadPending is set when -download was requested but the templates
-	// haven't been saved yet; such PRs are retried on the next run.
+
+	// Filled in when templates are inspected (-download, -severity, -tags, -new).
+	Severity  string     `json:"severity,omitempty"` // highest template severity
+	Templates []Template `json:"templates,omitempty"`
+	// Filtered PRs were seen but didn't match -severity/-tags/-new.
+	Filtered bool `json:"filtered,omitempty"`
+	// Pending PRs couldn't be inspected yet (rate limit, network); they are
+	// retried on the next run and reported once decided.
+	Pending bool `json:"pending,omitempty"`
+	// DownloadPending PRs were reported but not all templates were saved.
 	DownloadPending bool `json:"download_pending,omitempty"`
 }
 
@@ -59,12 +83,24 @@ type PullRequestData struct {
 }
 
 type config struct {
+	owner, repo string
 	outputFile  string
 	downloadDir string
 	state       string
 	silent      bool
+	jsonOut     bool
 	download    bool
+	newOnly     bool
 	lookback    time.Duration
+	match       *regexp.Regexp
+	exclude     *regexp.Regexp
+	severities  map[string]bool
+	tags        map[string]bool
+}
+
+// inspect reports whether templates have to be read for this run.
+func (c config) inspect() bool {
+	return c.download || c.newOnly || len(c.severities) > 0 || len(c.tags) > 0
 }
 
 type app struct {
@@ -84,11 +120,19 @@ func main() {
 
 func realMain() int {
 	var cfg config
+	var repoFlag, matchFlag, excludeFlag, sevFlag, tagsFlag string
 	flag.StringVar(&cfg.outputFile, "output", "pull_requests.json", "State file that records seen pull requests")
-	flag.BoolVar(&cfg.silent, "silent", false, "Silent mode: only print '<title> - <url>' lines to stdout (for notify)")
+	flag.BoolVar(&cfg.silent, "silent", false, "Silent mode: only print '[severity] <title> - <url>' lines to stdout (for notify)")
+	flag.BoolVar(&cfg.jsonOut, "json", false, "Print one JSON object per new PR to stdout (JSONL)")
 	flag.BoolVar(&cfg.download, "download", false, "Download the YAML templates added or modified by each new PR")
 	flag.StringVar(&cfg.downloadDir, "dir", ".", "Directory to download YAML files")
+	flag.StringVar(&repoFlag, "repo", defaultRepo, "Repository to watch (owner/name)")
 	flag.StringVar(&cfg.state, "state", "all", "PR state to watch: all, open or closed (CVE PRs are often merged within hours)")
+	flag.StringVar(&matchFlag, "match", defaultTitleMatch, "Regex a PR title must match ('.' for every PR)")
+	flag.StringVar(&excludeFlag, "exclude", "", "Regex of PR titles to ignore (e.g. '(?i)^(fix|update)')")
+	flag.StringVar(&sevFlag, "severity", "", "Only report PRs with a template of these severities (e.g. critical,high)")
+	flag.StringVar(&tagsFlag, "tags", "", "Only report PRs with a template carrying one of these tags (e.g. kev,rce)")
+	flag.BoolVar(&cfg.newOnly, "new", false, "Only report PRs that add a new template (skip fixes/updates)")
 	flag.DurationVar(&cfg.lookback, "since", 30*24*time.Hour, "How far back to look when there is no state file yet")
 	update := flag.Bool("update", false, "Check for updates to ntFetcher")
 	continuous := flag.Bool("continuous", false, "Keep running and check every -interval")
@@ -110,9 +154,8 @@ func realMain() int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	a := newApp(cfg, tok, os.Stdout, os.Stderr)
-
 	if *update {
+		a := newApp(cfg, tok, os.Stdout, os.Stderr)
 		if err := a.checkForUpdates(ctx); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			return 1
@@ -120,18 +163,12 @@ func realMain() int {
 		return 0
 	}
 
-	switch cfg.state {
-	case "all", "open", "closed":
-	default:
-		fmt.Fprintf(os.Stderr, "Error: -state must be all, open or closed (got %q)\n", cfg.state)
+	if err := cfg.parse(repoFlag, matchFlag, excludeFlag, sevFlag, tagsFlag); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		return 2
 	}
 	if *continuous && *interval <= 0 {
 		fmt.Fprintln(os.Stderr, "Error: -interval must be greater than 0")
-		return 2
-	}
-	if cfg.lookback <= 0 {
-		fmt.Fprintln(os.Stderr, "Error: -since must be greater than 0")
 		return 2
 	}
 	if cfg.download {
@@ -141,6 +178,7 @@ func realMain() int {
 		}
 	}
 
+	a := newApp(cfg, tok, os.Stdout, os.Stderr)
 	if !*continuous {
 		if err := a.runCheck(ctx); err != nil {
 			if ctx.Err() != nil {
@@ -168,10 +206,55 @@ func realMain() int {
 	}
 }
 
+// parse validates and stores the string flags.
+func (c *config) parse(repo, match, exclude, severities, tags string) error {
+	owner, name, ok := strings.Cut(strings.Trim(repo, "/ "), "/")
+	if !ok || owner == "" || name == "" || strings.Contains(name, "/") {
+		return fmt.Errorf("-repo must be owner/name (got %q)", repo)
+	}
+	c.owner, c.repo = owner, name
+
+	switch c.state {
+	case "all", "open", "closed":
+	default:
+		return fmt.Errorf("-state must be all, open or closed (got %q)", c.state)
+	}
+	if c.lookback <= 0 {
+		return errors.New("-since must be greater than 0")
+	}
+
+	var err error
+	if c.match, err = regexp.Compile(match); err != nil {
+		return fmt.Errorf("-match: %w", err)
+	}
+	if exclude != "" {
+		if c.exclude, err = regexp.Compile(exclude); err != nil {
+			return fmt.Errorf("-exclude: %w", err)
+		}
+	}
+	c.severities = splitSet(severities)
+	for s := range c.severities {
+		if _, ok := severityLevels[s]; !ok {
+			return fmt.Errorf("-severity: unknown severity %q (use info, low, medium, high, critical)", s)
+		}
+	}
+	c.tags = splitSet(tags)
+	return nil
+}
+
+func splitSet(list string) map[string]bool {
+	set := map[string]bool{}
+	for _, v := range strings.Split(list, ",") {
+		if v = strings.ToLower(strings.TrimSpace(v)); v != "" {
+			set[v] = true
+		}
+	}
+	return set
+}
+
 func newApp(cfg config, token string, stdout, stderr io.Writer) *app {
 	tt := &tokenTransport{token: token, host: "api.github.com", base: http.DefaultTransport}
-	api := &http.Client{Timeout: httpTimeout, Transport: tt}
-	gh := github.NewClient(api)
+	gh := github.NewClient(&http.Client{Timeout: httpTimeout, Transport: tt})
 	gh.UserAgent = "ntFetcher/" + Version
 	return &app{
 		cfg:          cfg,
@@ -229,52 +312,138 @@ func (a *app) runCheck(ctx context.Context) error {
 		return describeGitHubError("listing pull requests", err)
 	}
 
+	inspect := a.cfg.inspect()
 	for i := range newPRs {
-		newPRs[i].DownloadPending = a.cfg.download
+		newPRs[i].Pending = inspect
 	}
 	if len(newPRs) > 0 || newest.After(data.LastRun) {
 		data.PRs = append(newPRs, data.PRs...)
 		if newest.After(data.LastRun) {
 			data.LastRun = newest
 		}
-		// Persist before printing so a crash or Ctrl+C can't cause the same
-		// PRs to be reported twice; downloads are tracked via DownloadPending.
+		// Persist before reporting so a crash or Ctrl+C can't report the same
+		// PR twice; unfinished work is tracked by the pending flags.
 		if err := saveState(a.cfg.outputFile, data); err != nil {
-			a.report(newPRs)
+			if !inspect {
+				a.report(newPRs)
+			}
 			return fmt.Errorf("saving %s: %w", a.cfg.outputFile, err)
 		}
 	}
-	a.report(newPRs)
 
-	if !a.cfg.download {
+	if !inspect {
+		a.report(newPRs)
 		return nil
 	}
+
+	// Inspect new PRs and earlier ones that couldn't be finished, oldest
+	// first so notifications keep chronological order.
+	var decided []PullRequest
 	changed := false
-	for i := range data.PRs {
+	for i := len(data.PRs) - 1; i >= 0; i-- {
 		pr := &data.PRs[i]
-		if !pr.DownloadPending {
+		if !pr.Pending && !pr.DownloadPending {
 			continue
 		}
 		if ctx.Err() != nil {
 			break
 		}
-		if a.downloadPR(ctx, pr) {
+		templates, contents, err := a.inspectPR(ctx, pr)
+		if err != nil {
+			a.errorf("%v", describeGitHubError(fmt.Sprintf("inspecting PR #%d", prNumber(pr)), err))
+			var rle *github.RateLimitError
+			if errors.As(err, &rle) {
+				break // everything else would fail the same way
+			}
+			continue
+		}
+		changed = true
+		pr.Templates = templates
+		pr.Severity = highestSeverity(templates)
+		if pr.Pending {
+			pr.Pending = false
+			pr.Filtered = !a.matches(templates)
+			if !pr.Filtered {
+				decided = append(decided, *pr)
+			}
+		}
+		if a.cfg.download && !pr.Filtered {
+			pr.DownloadPending = !a.saveTemplates(pr, templates, contents)
+		} else {
 			pr.DownloadPending = false
-			changed = true
 		}
 	}
 	if changed {
 		if err := saveState(a.cfg.outputFile, data); err != nil {
+			a.report(decided)
 			return fmt.Errorf("saving %s: %w", a.cfg.outputFile, err)
 		}
 	}
+	a.report(decided)
 	return ctx.Err()
 }
 
+// matches applies -severity, -tags and -new to a PR's templates.
+func (a *app) matches(templates []Template) bool {
+	if a.cfg.newOnly {
+		added := false
+		for _, t := range templates {
+			added = added || t.Status == "added"
+		}
+		if !added {
+			return false
+		}
+	}
+	if len(a.cfg.severities) > 0 {
+		ok := false
+		for _, t := range templates {
+			ok = ok || a.cfg.severities[t.Severity]
+		}
+		if !ok {
+			return false
+		}
+	}
+	if len(a.cfg.tags) > 0 {
+		ok := false
+		for _, t := range templates {
+			for _, tag := range t.Tags {
+				ok = ok || a.cfg.tags[tag]
+			}
+		}
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+type jsonPR struct {
+	Number    int        `json:"number"`
+	Title     string     `json:"title"`
+	URL       string     `json:"url"`
+	Author    string     `json:"author,omitempty"`
+	CreatedAt time.Time  `json:"created_at"`
+	Severity  string     `json:"severity,omitempty"`
+	Templates []Template `json:"templates,omitempty"`
+}
+
+// report prints PRs oldest first, so a notification feed reads in order.
 func (a *app) report(prs []PullRequest) {
+	prs = append([]PullRequest(nil), prs...)
+	sort.SliceStable(prs, func(i, j int) bool { return prs[i].CreatedAt.Before(prs[j].CreatedAt) })
+	if a.cfg.jsonOut {
+		enc := json.NewEncoder(a.stdout)
+		for _, pr := range prs {
+			enc.Encode(jsonPR{
+				Number: prNumber(&pr), Title: pr.Title, URL: pr.HTMLURL, Author: pr.User.Login,
+				CreatedAt: pr.CreatedAt, Severity: pr.Severity, Templates: pr.Templates,
+			})
+		}
+		return
+	}
 	if a.cfg.silent {
 		for _, pr := range prs {
-			fmt.Fprintf(a.stdout, "%s - %s\n", pr.Title, pr.HTMLURL)
+			fmt.Fprintf(a.stdout, "%s%s - %s\n", severityPrefix(pr.Severity), pr.Title, pr.HTMLURL)
 		}
 		return
 	}
@@ -285,14 +454,21 @@ func (a *app) report(prs []PullRequest) {
 	}
 	fmt.Fprintf(a.stdout, "[%s] Found %d new pull requests:\n", ts, len(prs))
 	for _, pr := range prs {
-		fmt.Fprintf(a.stdout, "- %s (%s)\n", pr.Title, pr.HTMLURL)
+		fmt.Fprintf(a.stdout, "- %s%s (%s)\n", severityPrefix(pr.Severity), pr.Title, pr.HTMLURL)
 	}
 }
 
-// fetchNewPRs lists CVE PRs created at or after since that aren't in seen.
-// It also returns the creation time of the newest PR it saw (any title), which
-// becomes the next cutoff; using GitHub's timestamps avoids local clock skew
-// and the race between listing and recording the time.
+func severityPrefix(sev string) string {
+	if sev == "" {
+		return ""
+	}
+	return "[" + sev + "] "
+}
+
+// fetchNewPRs lists matching PRs created at or after since that aren't in
+// seen. It also returns the creation time of the newest PR it saw (any title),
+// which becomes the next cutoff; using GitHub's timestamps avoids local clock
+// skew and the race between listing and recording the time.
 func (a *app) fetchNewPRs(ctx context.Context, since time.Time, seen map[string]bool) ([]PullRequest, time.Time, error) {
 	opts := &github.PullRequestListOptions{
 		State:       a.cfg.state,
@@ -303,7 +479,7 @@ func (a *app) fetchNewPRs(ctx context.Context, since time.Time, seen map[string]
 	newest := since
 	var out []PullRequest
 	for {
-		prs, resp, err := a.gh.PullRequests.List(ctx, owner, repo, opts)
+		prs, resp, err := a.gh.PullRequests.List(ctx, a.cfg.owner, a.cfg.repo, opts)
 		if err != nil {
 			return nil, since, err
 		}
@@ -316,7 +492,7 @@ func (a *app) fetchNewPRs(ctx context.Context, since time.Time, seen map[string]
 				newest = created
 			}
 			title, link := pr.GetTitle(), pr.GetHTMLURL()
-			if link == "" || seen[link] || !isCVETitle(title) {
+			if link == "" || seen[link] || !a.titleMatches(title) {
 				continue
 			}
 			seen[link] = true
@@ -332,55 +508,114 @@ func (a *app) fetchNewPRs(ctx context.Context, since time.Time, seen map[string]
 	}
 }
 
-func isCVETitle(title string) bool {
-	return strings.Contains(strings.ToLower(title), "cve")
-}
-
-// downloadPR saves every template the PR adds or modifies. It returns true when
-// there is nothing left to retry.
-func (a *app) downloadPR(ctx context.Context, pr *PullRequest) bool {
-	num := pr.Number
-	if num == 0 {
-		num = prNumberFromURL(pr.HTMLURL)
-	}
-	if num == 0 {
-		a.errorf("cannot determine the PR number of %s, skipping download", pr.HTMLURL)
-		return true
-	}
-
-	files, err := a.listTemplateFiles(ctx, num)
-	if err != nil {
-		a.errorf("%v", describeGitHubError(fmt.Sprintf("listing files of PR #%d", num), err))
+func (a *app) titleMatches(title string) bool {
+	if a.cfg.match != nil && !a.cfg.match.MatchString(title) {
 		return false
 	}
-	if len(files) == 0 {
-		a.logf("PR #%d: no YAML templates in the diff", num)
-		return true
-	}
+	return a.cfg.exclude == nil || !a.cfg.exclude.MatchString(title)
+}
 
-	ok := true
+func prNumber(pr *PullRequest) int {
+	if pr.Number != 0 {
+		return pr.Number
+	}
+	return prNumberFromURL(pr.HTMLURL)
+}
+
+// inspectPR lists the templates a PR adds or modifies and reads them.
+func (a *app) inspectPR(ctx context.Context, pr *PullRequest) ([]Template, [][]byte, error) {
+	num := prNumber(pr)
+	if num == 0 {
+		return nil, nil, fmt.Errorf("cannot determine the PR number of %s", pr.HTMLURL)
+	}
+	files, err := a.listTemplateFiles(ctx, num)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(files) > maxTemplatesPerPR {
+		a.logf("PR #%d touches %d templates; inspecting the first %d", num, len(files), maxTemplatesPerPR)
+		files = files[:maxTemplatesPerPR]
+	}
+	templates := make([]Template, 0, len(files))
+	contents := make([][]byte, 0, len(files))
 	for _, f := range files {
-		name := safeFileName(f.GetFilename())
-		if name == "" || f.GetRawURL() == "" {
-			continue
-		}
-		content, err := a.fetchRaw(ctx, f.GetRawURL())
+		body, err := a.fetchRaw(ctx, f.GetRawURL())
 		if err != nil {
-			a.errorf("PR #%d: downloading %s: %v", num, f.GetFilename(), err)
-			ok = false
+			return nil, nil, fmt.Errorf("downloading %s: %w", f.GetFilename(), err)
+		}
+		t := parseTemplate(body)
+		t.Path, t.Status = f.GetFilename(), f.GetStatus()
+		templates = append(templates, t)
+		contents = append(contents, body)
+	}
+	return templates, contents, nil
+}
+
+// parseTemplate extracts id, severity and tags from a nuclei template. Bad
+// YAML just yields an empty result.
+func parseTemplate(body []byte) Template {
+	var doc struct {
+		ID   string `yaml:"id"`
+		Info struct {
+			Severity string `yaml:"severity"`
+			Tags     any    `yaml:"tags"`
+		} `yaml:"info"`
+	}
+	if yaml.Unmarshal(body, &doc) != nil {
+		return Template{}
+	}
+	t := Template{ID: doc.ID, Severity: strings.ToLower(strings.TrimSpace(doc.Info.Severity))}
+	var raw []string
+	switch v := doc.Info.Tags.(type) {
+	case string:
+		raw = strings.Split(v, ",")
+	case []any:
+		for _, x := range v {
+			raw = append(raw, fmt.Sprint(x))
+		}
+	}
+	for _, tag := range raw {
+		if tag = strings.ToLower(strings.TrimSpace(tag)); tag != "" {
+			t.Tags = append(t.Tags, tag)
+		}
+	}
+	return t
+}
+
+func highestSeverity(templates []Template) string {
+	best, level := "", severityUnknownLevel
+	for _, t := range templates {
+		if l, ok := severityLevels[t.Severity]; ok && l > level {
+			best, level = t.Severity, l
+		}
+	}
+	return best
+}
+
+// saveTemplates writes a PR's templates to the download directory and reports
+// whether all of them were saved.
+func (a *app) saveTemplates(pr *PullRequest, templates []Template, contents [][]byte) bool {
+	num := prNumber(pr)
+	ok := true
+	for i, t := range templates {
+		name := safeFileName(t.Path)
+		if name == "" {
 			continue
 		}
 		dst := filepath.Join(a.cfg.downloadDir, name)
-		changed, err := writeIfChanged(dst, content)
+		changed, err := writeIfChanged(dst, contents[i])
 		switch {
 		case err != nil:
 			a.errorf("PR #%d: writing %s: %v", num, dst, err)
 			ok = false
 		case changed:
-			a.logf("Updated: %s (PR #%d, %s)", dst, num, f.GetFilename())
+			a.logf("Updated: %s (PR #%d, %s)", dst, num, t.Path)
 		default:
 			a.logf("Unchanged: %s", dst)
 		}
+	}
+	if len(templates) == 0 {
+		a.logf("PR #%d: no YAML templates in the diff", num)
 	}
 	return ok
 }
@@ -389,12 +624,12 @@ func (a *app) listTemplateFiles(ctx context.Context, num int) ([]*github.CommitF
 	opts := &github.ListOptions{PerPage: 100}
 	var out []*github.CommitFile
 	for {
-		files, resp, err := a.gh.PullRequests.ListFiles(ctx, owner, repo, num, opts)
+		files, resp, err := a.gh.PullRequests.ListFiles(ctx, a.cfg.owner, a.cfg.repo, num, opts)
 		if err != nil {
 			return nil, err
 		}
 		for _, f := range files {
-			if isTemplateFile(f.GetFilename(), f.GetStatus()) {
+			if isTemplateFile(f.GetFilename(), f.GetStatus()) && f.GetRawURL() != "" {
 				out = append(out, f)
 			}
 		}
