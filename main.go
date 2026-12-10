@@ -4,15 +4,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
+	"path"
 	"path/filepath"
-	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -20,13 +23,22 @@ import (
 	"github.com/google/go-github/v39/github"
 )
 
-// Version information
-
 const (
-	Version = "0.2.2"
+	Version = "0.3.0"
+
+	owner = "projectdiscovery"
+	repo  = "nuclei-templates"
+
+	selfOwner = "admiralhr99"
+	selfRepo  = "ntFetcher"
+
+	httpTimeout     = 30 * time.Second
+	maxTemplateSize = 5 << 20 // refuse to save anything larger than 5 MB
+	downloadRetries = 3
 )
 
 type PullRequest struct {
+	Number    int       `json:"number,omitempty"`
 	Title     string    `json:"title"`
 	CreatedAt time.Time `json:"created_at"`
 	HTMLURL   string    `json:"html_url"`
@@ -36,6 +48,9 @@ type PullRequest struct {
 	Head struct {
 		SHA string `json:"sha"`
 	} `json:"head"`
+	// DownloadPending is set when -download was requested but the templates
+	// haven't been saved yet; such PRs are retried on the next run.
+	DownloadPending bool `json:"download_pending,omitempty"`
 }
 
 type PullRequestData struct {
@@ -43,436 +58,576 @@ type PullRequestData struct {
 	PRs     []PullRequest `json:"prs"`
 }
 
-func main() {
-	owner := "projectdiscovery"
-	repo := "nuclei-templates"
+type config struct {
+	outputFile  string
+	downloadDir string
+	state       string
+	silent      bool
+	download    bool
+	lookback    time.Duration
+}
 
-	// Command line flags
-	outputFile := flag.String("output", "pull_requests.json", "Output file for pull requests")
-	silent := flag.Bool("silent", false, "Silent mode")
-	download := flag.Bool("download", false, "Download YAML files")
+type app struct {
+	cfg          config
+	gh           *github.Client
+	apiTransport *tokenTransport
+	raw          *http.Client // template downloads (never carries the token)
+	stdout       io.Writer
+	stderr       io.Writer
+	now          func() time.Time
+	retryDelay   time.Duration
+}
+
+func main() {
+	os.Exit(realMain())
+}
+
+func realMain() int {
+	var cfg config
+	flag.StringVar(&cfg.outputFile, "output", "pull_requests.json", "State file that records seen pull requests")
+	flag.BoolVar(&cfg.silent, "silent", false, "Silent mode: only print '<title> - <url>' lines to stdout (for notify)")
+	flag.BoolVar(&cfg.download, "download", false, "Download the YAML templates added or modified by each new PR")
+	flag.StringVar(&cfg.downloadDir, "dir", ".", "Directory to download YAML files")
+	flag.StringVar(&cfg.state, "state", "all", "PR state to watch: all, open or closed (CVE PRs are often merged within hours)")
+	flag.DurationVar(&cfg.lookback, "since", 30*24*time.Hour, "How far back to look when there is no state file yet")
 	update := flag.Bool("update", false, "Check for updates to ntFetcher")
-	downloadDir := flag.String("dir", ".", "Directory to download YAML files")
-	continuous := flag.Bool("continuous", false, "Continuously check for new PRs (interval: 24h)")
-	version := flag.Bool("version", false, "Display version information")
+	continuous := flag.Bool("continuous", false, "Keep running and check every -interval")
 	interval := flag.Duration("interval", 24*time.Hour, "Interval for continuous mode")
+	token := flag.String("token", "", "GitHub token (default: $GITHUB_TOKEN); raises the API limit from 60 to 5000 requests/hour")
+	version := flag.Bool("version", false, "Display version information")
 	flag.Parse()
 
 	if *version {
 		fmt.Printf("ntFetcher version %s\n", Version)
-		return
+		return 0
 	}
+
+	tok := strings.TrimSpace(*token)
+	if tok == "" {
+		tok = strings.TrimSpace(os.Getenv("GITHUB_TOKEN"))
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	a := newApp(cfg, tok, os.Stdout, os.Stderr)
 
 	if *update {
-		checkForUpdates()
-		return
+		if err := a.checkForUpdates(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			return 1
+		}
+		return 0
 	}
 
-	// Ensure download directory exists
-	if *download {
-		if err := os.MkdirAll(*downloadDir, 0755); err != nil {
+	switch cfg.state {
+	case "all", "open", "closed":
+	default:
+		fmt.Fprintf(os.Stderr, "Error: -state must be all, open or closed (got %q)\n", cfg.state)
+		return 2
+	}
+	if *continuous && *interval <= 0 {
+		fmt.Fprintln(os.Stderr, "Error: -interval must be greater than 0")
+		return 2
+	}
+	if cfg.lookback <= 0 {
+		fmt.Fprintln(os.Stderr, "Error: -since must be greater than 0")
+		return 2
+	}
+	if cfg.download {
+		if err := os.MkdirAll(cfg.downloadDir, 0o755); err != nil {
 			fmt.Fprintf(os.Stderr, "Error creating download directory: %v\n", err)
-			os.Exit(1)
+			return 1
 		}
 	}
 
-	// Set up GitHub client
-	client := github.NewClient(nil)
-	ctx := context.Background()
-
-	// If continuous mode is enabled, set up signal handling
-	if *continuous {
-		fmt.Println("Running in continuous mode. Press Ctrl+C to exit.")
-
-		// Create a channel to handle OS signals
-		sigs := make(chan os.Signal, 1)
-		signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
-
-		// Create a ticker for the specified interval
-		ticker := time.NewTicker(*interval)
-		defer ticker.Stop()
-
-		// Run the first check immediately
-		runCheck(ctx, client, owner, repo, *outputFile, *silent, *download, *downloadDir)
-
-		// Then continue checking at intervals until interrupted
-		for {
-			select {
-			case <-ticker.C:
-				runCheck(ctx, client, owner, repo, *outputFile, *silent, *download, *downloadDir)
-			case <-sigs:
-				fmt.Println("\nReceived interrupt signal. Exiting...")
-				return
+	if !*continuous {
+		if err := a.runCheck(ctx); err != nil {
+			if ctx.Err() != nil {
+				return 130
 			}
+			a.errorf("%v", err)
+			return 1
 		}
-	} else {
-		// Single run mode
-		runCheck(ctx, client, owner, repo, *outputFile, *silent, *download, *downloadDir)
+		return 0
+	}
+
+	a.logf("Running in continuous mode (interval: %s). Press Ctrl+C to exit.", *interval)
+	ticker := time.NewTicker(*interval)
+	defer ticker.Stop()
+	for {
+		if err := a.runCheck(ctx); err != nil && ctx.Err() == nil {
+			a.errorf("%v", err)
+		}
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			a.logf("Received interrupt signal. Exiting...")
+			return 0
+		}
 	}
 }
 
-// runCheck performs a single check for new PRs
-func runCheck(ctx context.Context, client *github.Client, owner, repo, outputFile string, silent, download bool, downloadDir string) {
-	data, err := loadPreviousPRs(outputFile)
+func newApp(cfg config, token string, stdout, stderr io.Writer) *app {
+	tt := &tokenTransport{token: token, host: "api.github.com", base: http.DefaultTransport}
+	api := &http.Client{Timeout: httpTimeout, Transport: tt}
+	gh := github.NewClient(api)
+	gh.UserAgent = "ntFetcher/" + Version
+	return &app{
+		cfg:          cfg,
+		gh:           gh,
+		apiTransport: tt,
+		raw:          &http.Client{Timeout: httpTimeout},
+		stdout:       stdout,
+		stderr:       stderr,
+		now:          time.Now,
+		retryDelay:   2 * time.Second,
+	}
+}
+
+// tokenTransport adds the token only to requests for the GitHub API host, so
+// it can never leak to a redirect target or a raw-content host.
+type tokenTransport struct {
+	token string
+	host  string
+	base  http.RoundTripper
+}
+
+func (t *tokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.token == "" || !strings.EqualFold(req.URL.Host, t.host) {
+		return t.base.RoundTrip(req)
+	}
+	r := req.Clone(req.Context())
+	r.Header.Set("Authorization", "Bearer "+t.token)
+	return t.base.RoundTrip(r)
+}
+
+func (a *app) logf(format string, args ...any) {
+	if !a.cfg.silent {
+		fmt.Fprintf(a.stderr, format+"\n", args...)
+	}
+}
+
+func (a *app) errorf(format string, args ...any) {
+	fmt.Fprintf(a.stderr, "[ERR] "+format+"\n", args...)
+}
+
+// runCheck performs a single check for new PRs.
+func (a *app) runCheck(ctx context.Context) error {
+	data, err := loadState(a.cfg.outputFile, a.now().Add(-a.cfg.lookback))
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error loading previous pull requests: %v\n", err)
-		data = &PullRequestData{LastRun: time.Now().AddDate(0, -1, 0), PRs: []PullRequest{}}
+		return fmt.Errorf("loading %s: %w (the file was left untouched; fix or remove it)", a.cfg.outputFile, err)
 	}
 
-	newPRs, err := fetchNewPullRequests(ctx, client, owner, repo, data.LastRun, silent)
+	seen := make(map[string]bool, len(data.PRs))
+	for _, pr := range data.PRs {
+		seen[pr.HTMLURL] = true
+	}
+
+	newPRs, newest, err := a.fetchNewPRs(ctx, data.LastRun, seen)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error fetching new pull requests: %v\n", err)
+		return describeGitHubError("listing pull requests", err)
+	}
+
+	for i := range newPRs {
+		newPRs[i].DownloadPending = a.cfg.download
+	}
+	if len(newPRs) > 0 || newest.After(data.LastRun) {
+		data.PRs = append(newPRs, data.PRs...)
+		if newest.After(data.LastRun) {
+			data.LastRun = newest
+		}
+		// Persist before printing so a crash or Ctrl+C can't cause the same
+		// PRs to be reported twice; downloads are tracked via DownloadPending.
+		if err := saveState(a.cfg.outputFile, data); err != nil {
+			a.report(newPRs)
+			return fmt.Errorf("saving %s: %w", a.cfg.outputFile, err)
+		}
+	}
+	a.report(newPRs)
+
+	if !a.cfg.download {
+		return nil
+	}
+	changed := false
+	for i := range data.PRs {
+		pr := &data.PRs[i]
+		if !pr.DownloadPending {
+			continue
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		if a.downloadPR(ctx, pr) {
+			pr.DownloadPending = false
+			changed = true
+		}
+	}
+	if changed {
+		if err := saveState(a.cfg.outputFile, data); err != nil {
+			return fmt.Errorf("saving %s: %w", a.cfg.outputFile, err)
+		}
+	}
+	return ctx.Err()
+}
+
+func (a *app) report(prs []PullRequest) {
+	if a.cfg.silent {
+		for _, pr := range prs {
+			fmt.Fprintf(a.stdout, "%s - %s\n", pr.Title, pr.HTMLURL)
+		}
 		return
 	}
-
-	if len(newPRs) > 0 {
-		if !silent {
-			fmt.Printf("[%s] Found %d new pull requests:\n", time.Now().Format("2006-01-02 15:04:05"), len(newPRs))
-			for _, pr := range newPRs {
-				fmt.Printf("- %s\n", pr.Title)
-			}
-		}
-
-		if download {
-			if err := downloadYAMLFiles(newPRs, downloadDir); err != nil {
-				fmt.Fprintf(os.Stderr, "Error downloading YAML files: %v\n", err)
-			}
-		}
-
-		data.PRs = append(newPRs, data.PRs...)
-		data.LastRun = time.Now()
-		if err := writeToFile(data, outputFile); err != nil {
-			fmt.Fprintf(os.Stderr, "Error saving pull requests: %v\n", err)
-		}
-	} else if !silent {
-		fmt.Printf("[%s] No new pull requests found.\n", time.Now().Format("2006-01-02 15:04:05"))
+	ts := a.now().Format("2006-01-02 15:04:05")
+	if len(prs) == 0 {
+		fmt.Fprintf(a.stdout, "[%s] No new pull requests found.\n", ts)
+		return
+	}
+	fmt.Fprintf(a.stdout, "[%s] Found %d new pull requests:\n", ts, len(prs))
+	for _, pr := range prs {
+		fmt.Fprintf(a.stdout, "- %s (%s)\n", pr.Title, pr.HTMLURL)
 	}
 }
 
-func getPRSlice(prMap map[string]PullRequest) []PullRequest {
-	prSlice := make([]PullRequest, 0, len(prMap))
-	for _, pr := range prMap {
-		prSlice = append(prSlice, pr)
-	}
-	return prSlice
-}
-
-func fetchNewPullRequests(ctx context.Context, client *github.Client, owner, repo string, since time.Time, silent bool) ([]PullRequest, error) {
+// fetchNewPRs lists CVE PRs created at or after since that aren't in seen.
+// It also returns the creation time of the newest PR it saw (any title), which
+// becomes the next cutoff; using GitHub's timestamps avoids local clock skew
+// and the race between listing and recording the time.
+func (a *app) fetchNewPRs(ctx context.Context, since time.Time, seen map[string]bool) ([]PullRequest, time.Time, error) {
 	opts := &github.PullRequestListOptions{
-		State:     "open",
-		Sort:      "created",
-		Direction: "desc",
-		ListOptions: github.ListOptions{
-			PerPage: 100,
-		},
+		State:       a.cfg.state,
+		Sort:        "created",
+		Direction:   "desc",
+		ListOptions: github.ListOptions{PerPage: 100},
 	}
-
-	var newPRs []PullRequest
-
+	newest := since
+	var out []PullRequest
 	for {
-		prs, resp, err := client.PullRequests.List(ctx, owner, repo, opts)
+		prs, resp, err := a.gh.PullRequests.List(ctx, owner, repo, opts)
 		if err != nil {
-			return nil, err
+			return nil, since, err
 		}
-
 		for _, pr := range prs {
-			if pr.CreatedAt.After(since) && strings.Contains(strings.ToLower(*pr.Title), "cve") {
-				newPR := PullRequest{
-					Title:     *pr.Title,
-					CreatedAt: *pr.CreatedAt,
-					HTMLURL:   *pr.HTMLURL,
-					User: struct {
-						Login string `json:"login"`
-					}{
-						Login: *pr.User.Login,
-					},
-					Head: struct {
-						SHA string `json:"sha"`
-					}{
-						SHA: *pr.Head.SHA,
-					},
-				}
-
-				newPRs = append(newPRs, newPR)
-			} else if pr.CreatedAt.Before(since) || pr.CreatedAt.Equal(since) {
-				// We've reached PRs that are older than or equal to our last run, so we can stop
-				return newPRs, nil
+			created := pr.GetCreatedAt()
+			if created.Before(since) {
+				return out, newest, nil
 			}
+			if created.After(newest) {
+				newest = created
+			}
+			title, link := pr.GetTitle(), pr.GetHTMLURL()
+			if link == "" || seen[link] || !isCVETitle(title) {
+				continue
+			}
+			seen[link] = true
+			p := PullRequest{Number: pr.GetNumber(), Title: title, CreatedAt: created, HTMLURL: link}
+			p.User.Login = pr.GetUser().GetLogin()
+			p.Head.SHA = pr.GetHead().GetSHA()
+			out = append(out, p)
 		}
-
-		if resp.NextPage == 0 {
-			break
+		if resp == nil || resp.NextPage == 0 {
+			return out, newest, nil
 		}
 		opts.Page = resp.NextPage
 	}
-
-	return newPRs, nil
 }
 
-func loadPreviousPRs(filename string) (*PullRequestData, error) {
-	file, err := os.Open(filename)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return &PullRequestData{LastRun: time.Now().AddDate(0, -1, 0), PRs: []PullRequest{}}, nil
-		}
-		return nil, err
-	}
-	defer file.Close()
-
-	var data PullRequestData
-	decoder := json.NewDecoder(file)
-	if err := decoder.Decode(&data); err != nil {
-		return nil, err
-	}
-
-	return &data, nil
+func isCVETitle(title string) bool {
+	return strings.Contains(strings.ToLower(title), "cve")
 }
 
-func writeToFile(data *PullRequestData, filename string) error {
-	file, err := os.Create(filename)
-	if err != nil {
-		return err
+// downloadPR saves every template the PR adds or modifies. It returns true when
+// there is nothing left to retry.
+func (a *app) downloadPR(ctx context.Context, pr *PullRequest) bool {
+	num := pr.Number
+	if num == 0 {
+		num = prNumberFromURL(pr.HTMLURL)
 	}
-	defer file.Close()
-
-	encoder := json.NewEncoder(file)
-	encoder.SetIndent("", "  ")
-	return encoder.Encode(data)
-}
-
-func downloadYAMLFiles(prs []PullRequest, downloadDir string) error {
-	paths := []string{
-		"http/cves",
-		"network/cves",
-		"passive/cves",
-		"code/cves",
-		"headless/cves",
-		"dast/cves",
-		"javascript/cves",
-		"cloud/kubernetes/cves",
-	}
-
-	for _, pr := range prs {
-		cve := extractCVE(pr.Title)
-		if cve == "" {
-			fmt.Printf("Skipping PR: %s (No CVE found in title)\n", pr.Title)
-			continue
-		}
-
-		year := extractYear(cve)
-		if year == "" {
-			fmt.Printf("Skipping PR: %s (No year found in CVE)\n", pr.Title)
-			continue
-		}
-
-		cveUpper := strings.ToUpper(strings.TrimSuffix(cve, ".yaml"))
-		filename := cveUpper + ".yaml"
-		lowercaseFilename := strings.ToLower(cveUpper) + ".yaml"
-		localFilePath := filepath.Join(downloadDir, filename)
-
-		var downloadedURL string
-		var remoteContent []byte
-		for _, path := range paths {
-			url := fmt.Sprintf("https://raw.githubusercontent.com/projectdiscovery/nuclei-templates/%s/%s/%s/%s",
-				pr.Head.SHA,
-				path,
-				year,
-				filename)
-
-			content, err := fetchFileContent(url)
-			if err == nil {
-				downloadedURL = url
-				remoteContent = content
-				break
-			}
-		}
-
-		// If standard paths fail, try root with uppercase filename
-		if downloadedURL == "" {
-			url := fmt.Sprintf("https://raw.githubusercontent.com/projectdiscovery/nuclei-templates/%s/%s",
-				pr.Head.SHA,
-				filename)
-
-			content, err := fetchFileContent(url)
-			if err == nil {
-				downloadedURL = url
-				remoteContent = content
-			}
-		}
-
-		// If uppercase in root fails, try lowercase in root
-		if downloadedURL == "" {
-			url := fmt.Sprintf("https://raw.githubusercontent.com/projectdiscovery/nuclei-templates/%s/%s",
-				pr.Head.SHA,
-				lowercaseFilename)
-
-			content, err := fetchFileContent(url)
-			if err == nil {
-				downloadedURL = url
-				remoteContent = content
-			}
-		}
-
-		if downloadedURL != "" {
-			if shouldUpdateFile(localFilePath, remoteContent) {
-				if err := os.WriteFile(localFilePath, remoteContent, 0644); err != nil {
-					fmt.Printf("Failed to write file %s: %v\n", localFilePath, err)
-				} else {
-					fmt.Printf("Updated: %s\n", downloadedURL)
-				}
-			} else {
-				fmt.Printf("Skipped: %s (No changes)\n", filename)
-			}
-		} else {
-			fmt.Printf("Failed to download %s from any path\n", filename)
-		}
-	}
-
-	return nil
-}
-
-func extractCVE(title string) string {
-	// First, try to find CVE pattern in the whole string
-	re := regexp.MustCompile(`(?i)CVE-\d{4}-\d{4,7}`)
-	match := re.FindString(title)
-	if match != "" {
-		return strings.TrimSuffix(match, ".yaml")
-	}
-
-	// If no match found, split by common delimiters and check each part
-	parts := strings.FieldsFunc(title, func(r rune) bool {
-		return r == ' ' || r == ',' || r == ';' || r == ':'
-	})
-	for _, part := range parts {
-		if strings.HasPrefix(strings.ToUpper(part), "CVE-") {
-			return strings.TrimSuffix(part, ".yaml")
-		}
-	}
-	return ""
-}
-
-func extractYear(cve string) string {
-	parts := strings.Split(cve, "-")
-	if len(parts) >= 2 {
-		return parts[1]
-	}
-	return ""
-}
-
-func fetchFileContent(url string) ([]byte, error) {
-	resp, err := http.Get(url)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("bad status: %s", resp.Status)
-	}
-
-	return io.ReadAll(resp.Body)
-}
-
-func shouldUpdateFile(filename string, remoteContent []byte) bool {
-	localContent, err := os.ReadFile(filename)
-	if err != nil {
-		// File doesn't exist locally, should download
+	if num == 0 {
+		a.errorf("cannot determine the PR number of %s, skipping download", pr.HTMLURL)
 		return true
 	}
 
-	// Compare content
-	return !bytes.Equal(localContent, remoteContent)
+	files, err := a.listTemplateFiles(ctx, num)
+	if err != nil {
+		a.errorf("%v", describeGitHubError(fmt.Sprintf("listing files of PR #%d", num), err))
+		return false
+	}
+	if len(files) == 0 {
+		a.logf("PR #%d: no YAML templates in the diff", num)
+		return true
+	}
+
+	ok := true
+	for _, f := range files {
+		name := safeFileName(f.GetFilename())
+		if name == "" || f.GetRawURL() == "" {
+			continue
+		}
+		content, err := a.fetchRaw(ctx, f.GetRawURL())
+		if err != nil {
+			a.errorf("PR #%d: downloading %s: %v", num, f.GetFilename(), err)
+			ok = false
+			continue
+		}
+		dst := filepath.Join(a.cfg.downloadDir, name)
+		changed, err := writeIfChanged(dst, content)
+		switch {
+		case err != nil:
+			a.errorf("PR #%d: writing %s: %v", num, dst, err)
+			ok = false
+		case changed:
+			a.logf("Updated: %s (PR #%d, %s)", dst, num, f.GetFilename())
+		default:
+			a.logf("Unchanged: %s", dst)
+		}
+	}
+	return ok
 }
 
-// checkForUpdates checks GitHub for a newer version of ntFetcher
-func checkForUpdates() {
-	// Change this to your repository name
-	repoName := "ntFetcher"
-
-	fmt.Println("Checking for updates...")
-
-	// Construct the URL to check for releases
-	url := fmt.Sprintf("https://api.github.com/repos/admiralhr99/%s/releases/latest", repoName)
-
-	client := &http.Client{Timeout: 10 * time.Second}
-	req, err := http.NewRequest("GET", url, nil)
-	if err != nil {
-		fmt.Printf("Error creating request: %v\n", err)
-		return
-	}
-
-	// Add a user agent to avoid GitHub API rate limiting
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		fmt.Printf("Error checking for updates: %v\n", err)
-		return
-	}
-
-	//body, _ := io.ReadAll(resp.Body)
-	//fmt.Printf("Response: %s\n", string(body))
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		if resp.StatusCode == http.StatusNotFound {
-			fmt.Println("No new releases found.")
-			return
-		}
-		fmt.Printf("Error checking for updates: HTTP status %d\n", resp.StatusCode)
-		return
-	}
-
-	var release struct {
-		TagName string `json:"tag_name"`
-		HTMLURL string `json:"html_url"`
-		Assets  []struct {
-			Name               string `json:"name"`
-			BrowserDownloadURL string `json:"browser_download_url"`
-		} `json:"assets"`
-	}
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		fmt.Printf("Error reading response body: %v\n", err)
-		return
-	}
-
-	if err := json.Unmarshal(body, &release); err != nil {
-		fmt.Printf("Error parsing release information: %v\n", err)
-		fmt.Printf("Response body: %s\n", string(body))
-		return
-	}
-
-	if release.TagName == "" {
-		fmt.Println("Unable to determine remote version - no tag found in release")
-		fmt.Printf("Response body: %s\n", string(body))
-		return
-	}
-
-	fmt.Printf("Latest release on GitHub: %s\n", release.TagName)
-
-	// Remove 'v' prefix if present for comparison
-	remoteVersion := strings.TrimPrefix(release.TagName, "v")
-	currentVersion := Version
-
-	if remoteVersion > currentVersion {
-		fmt.Printf("A new version is available: %s (current: %s)\n", remoteVersion, currentVersion)
-		fmt.Println("Installing update...")
-
-		// Run go install command to update
-		installCmd := exec.Command("go", "install", "github.com/admiralhr99/ntFetcher@latest")
-		output, err := installCmd.CombinedOutput()
-
+func (a *app) listTemplateFiles(ctx context.Context, num int) ([]*github.CommitFile, error) {
+	opts := &github.ListOptions{PerPage: 100}
+	var out []*github.CommitFile
+	for {
+		files, resp, err := a.gh.PullRequests.ListFiles(ctx, owner, repo, num, opts)
 		if err != nil {
-			fmt.Printf("Update failed: %v\n", err)
-			fmt.Printf("Command output: %s\n", string(output))
-			fmt.Println("You can manually update by running: go install github.com/admiralhr99/ntFetcher@latest")
-			return
+			return nil, err
 		}
-
-		fmt.Println("Update successful! Please restart ntFetcher to use the new version.")
-	} else {
-		fmt.Printf("You are already running the latest version (%s)\n", currentVersion)
+		for _, f := range files {
+			if isTemplateFile(f.GetFilename(), f.GetStatus()) {
+				out = append(out, f)
+			}
+		}
+		if resp == nil || resp.NextPage == 0 {
+			return out, nil
+		}
+		opts.Page = resp.NextPage
 	}
+}
+
+func isTemplateFile(name, status string) bool {
+	if status == "removed" || strings.HasPrefix(name, ".github/") {
+		return false
+	}
+	ext := strings.ToLower(path.Ext(name))
+	return ext == ".yaml" || ext == ".yml"
+}
+
+// safeFileName reduces a repository path to a plain file name that can't
+// escape the download directory on any OS.
+func safeFileName(p string) string {
+	name := filepath.Base(path.Base(strings.ReplaceAll(p, `\`, "/")))
+	if name == "." || name == ".." || name == "/" || name == "" {
+		return ""
+	}
+	return name
+}
+
+func prNumberFromURL(link string) int {
+	i := strings.LastIndex(link, "/pull/")
+	if i < 0 {
+		return 0
+	}
+	n, err := strconv.Atoi(strings.Trim(link[i+len("/pull/"):], "/"))
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
+// fetchRaw downloads a file, retrying network errors, 429 and 5xx responses.
+func (a *app) fetchRaw(ctx context.Context, rawURL string) ([]byte, error) {
+	var lastErr error
+	for attempt := 0; attempt < downloadRetries; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-time.After(a.retryDelay * time.Duration(attempt)):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		body, retry, err := a.fetchOnce(ctx, rawURL)
+		if err == nil {
+			return body, nil
+		}
+		lastErr = err
+		if !retry || ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, lastErr
+}
+
+func (a *app) fetchOnce(ctx context.Context, rawURL string) ([]byte, bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	req.Header.Set("User-Agent", "ntFetcher/"+Version)
+	resp, err := a.raw.Do(req)
+	if err != nil {
+		return nil, true, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		retry := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
+		return nil, retry, fmt.Errorf("HTTP %s", resp.Status)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxTemplateSize+1))
+	if err != nil {
+		return nil, true, err
+	}
+	if len(body) > maxTemplateSize {
+		return nil, false, fmt.Errorf("file larger than %d bytes", maxTemplateSize)
+	}
+	return body, false, nil
+}
+
+func writeIfChanged(dst string, content []byte) (bool, error) {
+	if old, err := os.ReadFile(dst); err == nil && bytes.Equal(old, content) {
+		return false, nil
+	}
+	return true, writeFileAtomic(dst, content)
+}
+
+func loadState(filename string, defaultSince time.Time) (*PullRequestData, error) {
+	b, err := os.ReadFile(filename)
+	if errors.Is(err, os.ErrNotExist) {
+		return &PullRequestData{LastRun: defaultSince, PRs: []PullRequest{}}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var data PullRequestData
+	if err := json.Unmarshal(b, &data); err != nil {
+		return nil, err
+	}
+	if data.LastRun.IsZero() {
+		data.LastRun = defaultSince
+	}
+	if data.PRs == nil {
+		data.PRs = []PullRequest{}
+	}
+	return &data, nil
+}
+
+func saveState(filename string, data *PullRequestData) error {
+	b, err := json.MarshalIndent(data, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(filename, append(b, '\n'))
+}
+
+// writeFileAtomic writes to a temp file in the same directory and renames it
+// over dst, so readers never see a truncated file.
+func writeFileAtomic(dst string, content []byte) error {
+	dir := filepath.Dir(dst)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(dst)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(content); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	if err := os.Chmod(tmpName, 0o644); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+func describeGitHubError(what string, err error) error {
+	var rle *github.RateLimitError
+	if errors.As(err, &rle) {
+		return fmt.Errorf("%s: GitHub API rate limit exceeded (resets at %s); use -token or GITHUB_TOKEN for 5000 requests/hour",
+			what, rle.Rate.Reset.Time.Local().Format("15:04:05"))
+	}
+	var abuse *github.AbuseRateLimitError
+	if errors.As(err, &abuse) {
+		return fmt.Errorf("%s: GitHub secondary rate limit hit (retry after %s)", what, abuse.GetRetryAfter())
+	}
+	return fmt.Errorf("%s: %w", what, err)
+}
+
+// isNewerVersion compares dotted numeric versions ("0.10.0" > "0.2.2").
+func isNewerVersion(remote, current string) bool {
+	parse := func(v string) []int {
+		v = strings.TrimPrefix(strings.TrimSpace(v), "v")
+		if i := strings.IndexAny(v, "-+"); i >= 0 {
+			v = v[:i]
+		}
+		var nums []int
+		for _, p := range strings.Split(v, ".") {
+			n, _ := strconv.Atoi(p)
+			nums = append(nums, n)
+		}
+		return nums
+	}
+	r, c := parse(remote), parse(current)
+	for i := 0; i < len(r) || i < len(c); i++ {
+		var rv, cv int
+		if i < len(r) {
+			rv = r[i]
+		}
+		if i < len(c) {
+			cv = c[i]
+		}
+		if rv != cv {
+			return rv > cv
+		}
+	}
+	return false
+}
+
+// checkForUpdates checks GitHub for a newer release of ntFetcher and installs
+// it with `go install` when one exists.
+func (a *app) checkForUpdates(ctx context.Context) error {
+	fmt.Fprintln(a.stdout, "Checking for updates...")
+	rel, resp, err := a.gh.Repositories.GetLatestRelease(ctx, selfOwner, selfRepo)
+	if err != nil {
+		if resp != nil && resp.StatusCode == http.StatusNotFound {
+			fmt.Fprintln(a.stdout, "No releases published yet.")
+			return nil
+		}
+		return describeGitHubError("checking for updates", err)
+	}
+	tag := rel.GetTagName()
+	if tag == "" {
+		return errors.New("latest release has no tag")
+	}
+	fmt.Fprintf(a.stdout, "Latest release on GitHub: %s\n", tag)
+	if !isNewerVersion(tag, Version) {
+		fmt.Fprintf(a.stdout, "You are already running the latest version (%s)\n", Version)
+		return nil
+	}
+
+	pkg := fmt.Sprintf("github.com/%s/%s@%s", selfOwner, selfRepo, url.PathEscape(tag))
+	fmt.Fprintf(a.stdout, "A new version is available: %s (current: %s)\n", strings.TrimPrefix(tag, "v"), Version)
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		fmt.Fprintf(a.stdout, "Go toolchain not found in PATH. Update manually: go install %s\n", pkg)
+		return nil
+	}
+	fmt.Fprintln(a.stdout, "Installing update...")
+	out, err := exec.CommandContext(ctx, goBin, "install", pkg).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("go install failed: %v\n%s\nYou can update manually: go install %s", err, out, pkg)
+	}
+	fmt.Fprintln(a.stdout, "Update successful! Please restart ntFetcher to use the new version.")
+	return nil
 }
