@@ -8,7 +8,7 @@ ntFetcher is a Go application designed to fetch and track new CVE-related pull r
 - Reads each PR's templates: shows the severity, filters by severity, tags or new-templates-only (`-severity`, `-tags`, `-new`)
 - Title filters with regexes (`-match`, `-exclude`) and any template repository (`-repo`)
 - JSONL output (`-json`) for automation
-- Downloads the exact YAML templates each PR adds or modifies (works for PRs from forks and any directory layout)
+- Downloads the exact YAML templates each PR adds or modifies, keeping the repository layout under `-dir` (e.g. `http/cves/2026/CVE-2026-1234.yaml`), so same-named templates in different directories never overwrite each other (works for PRs from forks)
 - Failed downloads are retried on the next run instead of being lost
 - Continuous monitoring mode for automated checking
 - GitHub token support (`-token` / `GITHUB_TOKEN`) for 5000 API requests/hour instead of 60
@@ -90,7 +90,7 @@ ntFetcher -match . -repo projectdiscovery/nuclei-templates -output all_prs.json
 ntFetcher -json -severity critical | jq -r '.templates[].id'
 ```
 
-`-download`, `-severity`, `-tags` and `-new` read the templates of each PR (one extra API call per PR, so set a token). If GitHub rate-limits the run, the remaining PRs are kept as pending and processed on the next run.
+`-download`, `-severity`, `-tags` and `-new` read the templates of each PR (one extra API call per PR, so set a token). Combined filters must hold for the same template: `-new -severity critical` reports a PR only if it adds a critical template. If GitHub rate-limits the run (primary or secondary limit, 403 or 429), inspection stops at once and the remaining PRs are kept as pending and processed on the next run.
 
 ### Flags
 
@@ -145,6 +145,8 @@ Each new PR is printed as `<title> - <url>` (prefixed with `[severity]` when tem
 
 ## Version History
 
+- v0.3.2: `-new`/`-severity`/`-tags` are evaluated per template; downloads keep the repository layout (no more overwrites between `http/` and `dast/` copies); stop immediately on secondary or 429 rate limits (go-github v39 didn't recognise GitHub's current responses); dot-files such as `.pre-commit-config.yaml` are no longer treated as templates; raw downloads honour `Retry-After`
+- v0.3.1: build toolchain pinned to Go 1.27.5
 - v0.3.0: severity/tags/new-template filters with severity in the output, `-match`/`-exclude` title regexes, `-json`, `-repo`, watch merged/closed PRs too (`-state`), fix empty output in `-silent` mode, download templates via the PR file list (fork PRs, any path), retry failed downloads, GitHub token support, atomic state writes, never overwrite an unreadable state file, numeric version comparison in `-update`, `-since` flag
 - v0.2.2: fix -update bug
 - v0.2.1: edit update message

@@ -27,7 +27,7 @@ import (
 )
 
 const (
-	Version = "0.3.1"
+	Version = "0.3.2"
 
 	defaultRepo = "projectdiscovery/nuclei-templates"
 
@@ -112,6 +112,7 @@ type app struct {
 	stderr       io.Writer
 	now          func() time.Time
 	retryDelay   time.Duration
+	maxRetryWait time.Duration // cap on a server's Retry-After
 }
 
 func main() {
@@ -265,6 +266,7 @@ func newApp(cfg config, token string, stdout, stderr io.Writer) *app {
 		stderr:       stderr,
 		now:          time.Now,
 		retryDelay:   2 * time.Second,
+		maxRetryWait: 60 * time.Second,
 	}
 }
 
@@ -351,8 +353,7 @@ func (a *app) runCheck(ctx context.Context) error {
 		templates, contents, err := a.inspectPR(ctx, pr)
 		if err != nil {
 			a.errorf("%v", describeGitHubError(fmt.Sprintf("inspecting PR #%d", prNumber(pr)), err))
-			var rle *github.RateLimitError
-			if errors.As(err, &rle) {
+			if isRateLimited(err) {
 				break // everything else would fail the same way
 			}
 			continue
@@ -383,36 +384,36 @@ func (a *app) runCheck(ctx context.Context) error {
 	return ctx.Err()
 }
 
-// matches applies -severity, -tags and -new to a PR's templates.
+// matches applies -severity, -tags and -new to a PR's templates. A PR
+// matches when one template satisfies all of them: with -new -severity
+// critical, a PR that adds an info template and modifies an unrelated
+// critical one is not reported.
 func (a *app) matches(templates []Template) bool {
-	if a.cfg.newOnly {
-		added := false
-		for _, t := range templates {
-			added = added || t.Status == "added"
-		}
-		if !added {
-			return false
+	if !a.cfg.newOnly && len(a.cfg.severities) == 0 && len(a.cfg.tags) == 0 {
+		return true
+	}
+	for _, t := range templates {
+		if a.templateMatches(t) {
+			return true
 		}
 	}
-	if len(a.cfg.severities) > 0 {
-		ok := false
-		for _, t := range templates {
-			ok = ok || a.cfg.severities[t.Severity]
-		}
-		if !ok {
-			return false
-		}
+	return false
+}
+
+func (a *app) templateMatches(t Template) bool {
+	if a.cfg.newOnly && t.Status != "added" {
+		return false
+	}
+	if len(a.cfg.severities) > 0 && !a.cfg.severities[t.Severity] {
+		return false
 	}
 	if len(a.cfg.tags) > 0 {
-		ok := false
-		for _, t := range templates {
-			for _, tag := range t.Tags {
-				ok = ok || a.cfg.tags[tag]
+		for _, tag := range t.Tags {
+			if a.cfg.tags[tag] {
+				return true
 			}
 		}
-		if !ok {
-			return false
-		}
+		return false
 	}
 	return true
 }
@@ -598,11 +599,13 @@ func (a *app) saveTemplates(pr *PullRequest, templates []Template, contents [][]
 	num := prNumber(pr)
 	ok := true
 	for i, t := range templates {
-		name := safeFileName(t.Path)
-		if name == "" {
+		rel := safeRelPath(t.Path)
+		if rel == "" {
+			a.errorf("PR #%d: refusing to save unsafe path %q", num, t.Path)
+			ok = false
 			continue
 		}
-		dst := filepath.Join(a.cfg.downloadDir, name)
+		dst := filepath.Join(a.cfg.downloadDir, rel)
 		changed, err := writeIfChanged(dst, contents[i])
 		switch {
 		case err != nil:
@@ -640,22 +643,44 @@ func (a *app) listTemplateFiles(ctx context.Context, num int) ([]*github.CommitF
 	}
 }
 
+// isTemplateFile reports whether a PR file is a template to inspect: a YAML
+// file that wasn't removed and doesn't live in (or is) a dot-file, such as
+// .github/workflows/*.yml or .pre-commit-config.yaml.
 func isTemplateFile(name, status string) bool {
-	if status == "removed" || strings.HasPrefix(name, ".github/") {
+	if status == "removed" {
 		return false
+	}
+	for _, seg := range strings.Split(name, "/") {
+		if strings.HasPrefix(seg, ".") {
+			return false
+		}
 	}
 	ext := strings.ToLower(path.Ext(name))
 	return ext == ".yaml" || ext == ".yml"
 }
 
-// safeFileName reduces a repository path to a plain file name that can't
-// escape the download directory on any OS.
-func safeFileName(p string) string {
-	name := filepath.Base(path.Base(strings.ReplaceAll(p, `\`, "/")))
-	if name == "." || name == ".." || name == "/" || name == "" {
+// safeRelPath turns a repository path into a relative path that stays inside
+// the download directory on any OS, keeping the repository layout so
+// templates with the same file name in different directories (http/cves and
+// dast/cves, say) don't overwrite each other. It returns "" for paths that
+// can't be stored safely.
+func safeRelPath(p string) string {
+	var parts []string
+	for _, seg := range strings.Split(strings.ReplaceAll(p, `\`, "/"), "/") {
+		switch {
+		case seg == "" || seg == ".":
+			continue
+		case seg == ".." || strings.ContainsAny(seg, ":*?\"<>|") || strings.TrimRight(seg, ". ") != seg:
+			// parent references, Windows drive/stream separators, reserved
+			// characters and trailing dots/spaces (silently dropped on Windows)
+			return ""
+		}
+		parts = append(parts, seg)
+	}
+	if len(parts) == 0 {
 		return ""
 	}
-	return name
+	return filepath.Join(parts...)
 }
 
 func prNumberFromURL(link string) int {
@@ -681,41 +706,103 @@ func (a *app) fetchRaw(ctx context.Context, rawURL string) ([]byte, error) {
 				return nil, ctx.Err()
 			}
 		}
-		body, retry, err := a.fetchOnce(ctx, rawURL)
+		body, retry, wait, err := a.fetchOnce(ctx, rawURL)
 		if err == nil {
 			return body, nil
 		}
 		lastErr = err
-		if !retry || ctx.Err() != nil {
+		if !retry || ctx.Err() != nil || attempt == downloadRetries-1 {
 			break
+		}
+		if wait > 0 { // honour the server's Retry-After before the next attempt
+			select {
+			case <-time.After(wait):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 		}
 	}
 	return nil, lastErr
 }
 
-func (a *app) fetchOnce(ctx context.Context, rawURL string) ([]byte, bool, error) {
+// fetchOnce makes one download attempt. It reports whether the error is worth
+// retrying and how long the server asked to wait first (Retry-After, capped).
+func (a *app) fetchOnce(ctx context.Context, rawURL string) ([]byte, bool, time.Duration, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return nil, false, err
+		return nil, false, 0, err
 	}
 	req.Header.Set("User-Agent", "ntFetcher/"+Version)
 	resp, err := a.raw.Do(req)
 	if err != nil {
-		return nil, true, err
+		return nil, true, 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		retry := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
-		return nil, retry, fmt.Errorf("HTTP %s", resp.Status)
+		var wait time.Duration
+		if retry {
+			wait = retryAfter(resp.Header.Get("Retry-After"), a.now(), a.maxRetryWait)
+		}
+		return nil, retry, wait, fmt.Errorf("HTTP %s", resp.Status)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxTemplateSize+1))
 	if err != nil {
-		return nil, true, err
+		return nil, true, 0, err
 	}
 	if len(body) > maxTemplateSize {
-		return nil, false, fmt.Errorf("file larger than %d bytes", maxTemplateSize)
+		return nil, false, 0, fmt.Errorf("file larger than %d bytes", maxTemplateSize)
 	}
-	return body, false, nil
+	return body, false, 0, nil
+}
+
+// retryAfter parses a Retry-After header (seconds or an HTTP date) into a
+// wait of at most max. Missing or unparsable values give 0.
+func retryAfter(v string, now time.Time, max time.Duration) time.Duration {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0
+	}
+	var d time.Duration
+	if secs, err := strconv.Atoi(v); err == nil {
+		d = time.Duration(secs) * time.Second
+	} else if t, err := http.ParseTime(v); err == nil {
+		d = t.Sub(now)
+	}
+	if d < 0 {
+		return 0
+	}
+	if d > max {
+		return max
+	}
+	return d
+}
+
+// isRateLimited reports whether err is a primary or secondary GitHub rate
+// limit, after which further API calls in this run would fail the same way.
+// go-github v39 only recognises a 403 whose documentation_url ends in
+// "#abuse-rate-limits"; GitHub now also answers 429, and secondary limits
+// point at "...#about-secondary-rate-limits", so those are checked here too.
+func isRateLimited(err error) bool {
+	var rle *github.RateLimitError
+	var abuse *github.AbuseRateLimitError
+	if errors.As(err, &rle) || errors.As(err, &abuse) {
+		return true
+	}
+	var er *github.ErrorResponse
+	if !errors.As(err, &er) || er.Response == nil {
+		return false
+	}
+	switch er.Response.StatusCode {
+	case http.StatusTooManyRequests:
+		return true
+	case http.StatusForbidden:
+		msg := strings.ToLower(er.Message + " " + er.DocumentationURL)
+		return er.Response.Header.Get("X-RateLimit-Remaining") == "0" ||
+			strings.Contains(msg, "secondary rate limit") || strings.Contains(msg, "secondary-rate-limit") ||
+			strings.Contains(msg, "rate limit exceeded")
+	}
+	return false
 }
 
 func writeIfChanged(dst string, content []byte) (bool, error) {
@@ -795,6 +882,9 @@ func describeGitHubError(what string, err error) error {
 	var abuse *github.AbuseRateLimitError
 	if errors.As(err, &abuse) {
 		return fmt.Errorf("%s: GitHub secondary rate limit hit (retry after %s)", what, abuse.GetRetryAfter())
+	}
+	if isRateLimited(err) {
+		return fmt.Errorf("%s: GitHub rate limit hit, try again later; use -token or GITHUB_TOKEN for a higher limit: %w", what, err)
 	}
 	return fmt.Errorf("%s: %w", what, err)
 }
