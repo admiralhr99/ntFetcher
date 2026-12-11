@@ -27,7 +27,7 @@ import (
 )
 
 const (
-	Version = "0.3.2"
+	Version = "0.3.3"
 
 	defaultRepo = "projectdiscovery/nuclei-templates"
 
@@ -698,28 +698,29 @@ func prNumberFromURL(link string) int {
 // fetchRaw downloads a file, retrying network errors, 429 and 5xx responses.
 func (a *app) fetchRaw(ctx context.Context, rawURL string) ([]byte, error) {
 	var lastErr error
+	var serverWait time.Duration // Retry-After from the previous attempt
 	for attempt := 0; attempt < downloadRetries; attempt++ {
 		if attempt > 0 {
-			select {
-			case <-time.After(a.retryDelay * time.Duration(attempt)):
-			case <-ctx.Done():
-				return nil, ctx.Err()
+			// One wait per retry: the server's Retry-After when it gave one,
+			// the linear backoff otherwise.
+			wait := a.retryDelay * time.Duration(attempt)
+			if serverWait > 0 {
+				wait = serverWait
 			}
-		}
-		body, retry, wait, err := a.fetchOnce(ctx, rawURL)
-		if err == nil {
-			return body, nil
-		}
-		lastErr = err
-		if !retry || ctx.Err() != nil || attempt == downloadRetries-1 {
-			break
-		}
-		if wait > 0 { // honour the server's Retry-After before the next attempt
 			select {
 			case <-time.After(wait):
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
+		}
+		body, retry, w, err := a.fetchOnce(ctx, rawURL)
+		if err == nil {
+			return body, nil
+		}
+		lastErr = err
+		serverWait = w
+		if !retry || ctx.Err() != nil {
+			break
 		}
 	}
 	return nil, lastErr

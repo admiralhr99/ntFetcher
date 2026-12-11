@@ -563,3 +563,22 @@ func TestRawDownloadHonoursRetryAfter(t *testing.T) {
 		t.Fatalf("out=%q remaining 429s=%d", out, f.raw429.Load())
 	}
 }
+
+func TestRetryAfterReplacesBackoff(t *testing.T) {
+	f := newFakeGitHub(t, samplePRs())
+	f.raw429.Store(1)
+	dir := t.TempDir()
+	cfg := config{outputFile: filepath.Join(dir, "state.json"), state: "all", silent: true, download: true, downloadDir: dir, lookback: 30 * 24 * time.Hour}
+	a, out := testApp(t, f, cfg, "")
+	a.retryDelay = 3 * time.Second // would be added on top of Retry-After before
+	start := time.Now()
+	if err := a.runCheck(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("took %s: the linear backoff was added to the server's Retry-After", d)
+	}
+	if strings.Count(out.String(), "\n") != 2 {
+		t.Fatalf("out = %q", out)
+	}
+}
