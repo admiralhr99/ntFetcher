@@ -1,6 +1,6 @@
 module github.com/admiralhr99/ntFetcher
 
-go 1.21.3
+go 1.27.5
 
 require (
 	github.com/google/go-github/v39 v39.2.0
