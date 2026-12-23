@@ -152,3 +152,7 @@ Each new PR is printed as `<title> - <url>` (prefixed with `[severity]` when tem
 - v0.2.1: edit update message
 - v0.2.0: Added continuous mode, custom download directory, self-update functionality
 - v0.1.0: Initial release
+
+## License
+
+MIT, see [LICENSE](LICENSE).
